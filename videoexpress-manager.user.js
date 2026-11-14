@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VideoExpress Library Manager
 // @namespace    https://app.videoexpress.ai/
-// @version      0.9.10
+// @version      0.9.11
 // @description  Manage folders, upload images, batch generate images from prompts, and batch convert images to videos inside VideoExpress AI.
 // @match        https://app.videoexpress.ai/*
 // @grant        none
@@ -86,6 +86,7 @@
   const UI_STATE_KEY = "videoexpress.manager.ui-state.v1";
   const SESSION_META_KEY = "videoexpress.manager.sessions.v1";
   const GEN_RUN_KEY = "videoexpress.manager.generator-run.v1";
+  const PROJECT_TRANSFER_KEY = "videoexpress.manager.project-transfer.v1";
   const IMAGE_DOWNLOAD_KEY = "videoexpress.manager.image-download.v1";
   let _queryUuidSupported = null; // cache probe for server-side uuid query support (I3)
 
@@ -97,6 +98,8 @@
     history: loadHistory(),
     running: false,
     stopRequested: false,
+    projectMoving: false,
+    projectTransfer: loadProjectTransfer(),
     uploadInProgress: false,
     downloadInProgress: false,
     selectedFiles: [],
@@ -486,6 +489,10 @@
     return { folderName, folder: created };
   }
   async function checkExpiredSessions() {
+    return projectSafeBackground(checkExpiredSessionsCore);
+  }
+
+  async function checkExpiredSessionsCore() {
     if (!config.autoExpireSessions) return;
     let meta;
     try { meta = loadSessions(); } catch { return; }
@@ -494,6 +501,8 @@
     if (!entries.length) return;
     let changed = false;
     for (const [key, s] of entries) {
+      const transfer = state.projectTransfer;
+      if (transfer && !transfer.complete && (String(s.folderId) === String(transfer.destination && transfer.destination.id) || transfer.entries.some((entry) => String(entry.record.folderId) === String(s.folderId)))) continue;
       if (!s || !s.expiresAt || s.autoExpire === false) continue;
       const exp = new Date(s.expiresAt).getTime();
       if (!Number.isFinite(exp) || now < exp) continue;
@@ -1255,6 +1264,249 @@ function extractVideoIdFromStatus(payload) {
     });
   }
 
+  // Completed history is the source of truth; legacy queues have no generatorRunId.
+  function getCompletedBatches() {
+    const groups = new Map();
+    for (const [key, record] of Object.entries(state.history.records)) {
+      if (!record || normalizeStatus(record.status) !== "completed") continue;
+      const id = record.generatorRunId ? `run:${record.generatorRunId}:folder:${record.folderId}` : `folder:${record.folderId}`;
+      if (!groups.has(id)) groups.set(id, { id, folderId: String(record.folderId), title: record.folderTitle || `Folder ${record.folderId}`, startedAt: record.startedAt || record.completedAt || "", records: [], remaining: 0 });
+      const group = groups.get(id);
+      group.records.push({ key, record });
+      if (!record.downloadedAt) group.remaining++;
+    }
+    return [...groups.values()];
+  }
+
+  function loadProjectTransfer() {
+    try {
+      const job = JSON.parse(localStorage.getItem(PROJECT_TRANSFER_KEY) || "null");
+      return job && Array.isArray(job.entries) ? job : null;
+    } catch { return null; }
+  }
+
+  function saveProjectTransfer() {
+    localStorage.setItem(PROJECT_TRANSFER_KEY, JSON.stringify(state.projectTransfer));
+  }
+
+  async function moveProjectEntry(entry, destination) {
+    if (entry.done) return;
+    const record = state.history.records[entry.sourceKey] || entry.record;
+    const destinationId = String(destination.id);
+    if (!record.videoId) throw new Error("The video ID is not available yet. Wait for status polling, then retry.");
+    if (!record.imageId) throw new Error("The source image ID is missing; this item cannot be moved safely.");
+    const newKey = makeRecordKey(destinationId, record.imageId);
+    const existing = state.history.records[newKey];
+    if (existing && newKey !== entry.sourceKey && String(existing.videoId) !== String(record.videoId)) {
+      throw new Error("The destination already has history for this image and a different video. Choose another project.");
+    }
+    for (const [flag, id] of [["videoMoved", record.videoId], ["imageMoved", record.imageId]]) {
+      if (entry[flag]) continue;
+      const result = await api.moveItem(String(id), destinationId);
+      if (!result || result.success !== true) throw new Error(result && (result.message || result.error) || "The website did not confirm the move.");
+      entry[flag] = true;
+      saveProjectTransfer();
+    }
+    state.history.records[newKey] = {
+      ...existing, ...record,
+      downloadedAt: record.downloadedAt || (existing && existing.downloadedAt) || null,
+      prompt: record.prompt || (existing && existing.prompt) || "",
+      folderId: destinationId, folderTitle: destination.title || destination.name,
+      originalFolderId: record.originalFolderId || record.folderId,
+      projectOrder: entry.order || record.projectOrder,
+      movedAt: new Date().toISOString(),
+    };
+    if (entry.sourceKey !== newKey) delete state.history.records[entry.sourceKey];
+    saveHistory();
+    const run = state.gen.run;
+    if (run && run.id === record.generatorRunId) {
+      const item = run.items.find((item) => item.image && String(item.image.mediaId) === String(record.imageId));
+      if (item) {
+        item.projectFolderId = destinationId;
+        if (item.video) item.video.moved = true;
+        saveGenRun();
+      }
+    }
+    entry.done = true;
+    entry.error = "";
+    saveProjectTransfer();
+  }
+
+  const projectBackgroundTasks = new Set();
+  async function projectSafeBackground(task) {
+    if (state.projectMoving) return;
+    const promise = task();
+    projectBackgroundTasks.add(promise);
+    try { return await promise; }
+    finally { projectBackgroundTasks.delete(promise); }
+  }
+
+  function projectOperationBusy() {
+    return state.projectMoving || state.running || state.gen.running || state.uploadInProgress || state.downloadInProgress || state.timelineExport.running;
+  }
+
+  function replanProjectEntries(job) {
+    return job.entries.map((entry) => {
+      const sourceKey = entry.done ? makeRecordKey(job.destination.id, entry.record.imageId) : entry.sourceKey;
+      return { sourceKey, record: { ...(state.history.records[sourceKey] || entry.record) }, order: entry.order };
+    });
+  }
+
+  async function runProjectTransfer() {
+    if (projectOperationBusy()) throw new Error("Wait for generation, uploads, downloads, or export to finish before moving a batch.");
+    const job = state.projectTransfer;
+    if (!job || job.complete) return;
+    state.projectMoving = true;
+    job.error = "";
+    root.inert = true;
+    els.projectStatus.textContent = "Preparing transfer…";
+    try {
+      await Promise.allSettled([...projectBackgroundTasks]);
+      await refreshFolders();
+      if (!job.destination) {
+        let folder = state.folders.find((folder) => (folder.title || folder.name) === job.newName);
+        if (!folder) {
+          // Save the planned name before creating. A retry first looks for that name.
+          saveProjectTransfer();
+          await api.createFolder(job.newName);
+          await refreshFolders();
+          folder = state.folders.find((folder) => (folder.title || folder.name) === job.newName);
+        }
+        if (!folder) throw new Error("Could not find the new project. Retry to refresh the project list.");
+        job.destination = { id: String(folder.id), title: folder.title || folder.name };
+        saveProjectTransfer();
+      }
+      if (!state.folders.some((folder) => String(folder.id) === String(job.destination.id))) throw new Error("The destination project no longer exists. Restore it before retrying this transfer.");
+      for (let index = 0; index < job.entries.length; index++) {
+        const entry = job.entries[index];
+        if (entry.done) continue;
+        els.projectStatus.textContent = `Moving ${index + 1} of ${job.entries.length} to ${job.destination.title}…`;
+        try {
+          const record = state.history.records[entry.sourceKey] || entry.record;
+          if (!record.videoId && record.uuid) {
+            await resolveMissingVideoIdsViaStatus([record]);
+            entry.record = { ...record };
+            saveProjectTransfer();
+          }
+          await moveProjectEntry(entry, job.destination);
+        } catch (error) {
+          entry.error = error.message || String(error);
+          saveProjectTransfer();
+        }
+      }
+      job.complete = job.entries.every((entry) => entry.done);
+      saveProjectTransfer();
+      if (job.complete) {
+        config.autoSession = false;
+        config.batchFolderId = String(job.destination.id);
+        persistGenSettings();
+        selectFolder(job.destination.id);
+        logLine(`Organized ${job.entries.length} completed videos into "${job.destination.title}". Download history preserved.`);
+      }
+    } catch (error) {
+      job.error = error.message || String(error);
+      saveProjectTransfer();
+    } finally {
+      state.projectMoving = false;
+      root.inert = false;
+      renderProjectOrganizer();
+      renderQueue();
+      updateButtonStates();
+    }
+  }
+
+  function renderProjectOrganizer() {
+    if (!els.projectSource) return;
+    const job = state.projectTransfer;
+    const pending = job && !job.complete;
+    const editing = pending && job.changingDestination;
+    const batches = getCompletedBatches();
+    const previous = els.projectSource.value;
+    els.projectSource.innerHTML = batches.map((batch) => `<option value="${escapeAttr(batch.id)}">${escapeHtml(batch.title)} · ${batch.records.length} completed · ${escapeHtml(formatDateTime(batch.startedAt))}${batch.id.startsWith("folder:") ? " · legacy queue" : ""}</option>`).join("");
+    if (batches.some((batch) => batch.id === previous)) els.projectSource.value = previous;
+    if (pending) {
+      els.projectSource.innerHTML = `<option value="${escapeAttr(job.sourceId)}">${escapeHtml(job.sourceTitle || job.sourceId)} · saved transfer</option>`;
+      if (!editing) {
+        els.projectKind.value = job.destination ? "existing" : "new";
+        els.projectName.value = job.newName || "";
+      }
+    }
+    const batch = batches.find((batch) => batch.id === els.projectSource.value);
+    const records = pending ? job.entries.map((entry) => entry.record) : batch ? batch.records.map((entry) => entry.record) : [];
+    const remaining = records.filter((record) => !record.downloadedAt).length;
+    els.projectPreview.textContent = records.length
+      ? `${records.length} completed videos and their source images · ${remaining} awaiting download.\n` + records.slice(0, 6).map((record) => record.imageName || record.imageId).join("\n") + (records.length > 6 ? `\n…and ${records.length - 6} more` : "")
+      : "No completed batches in this browser's saved history yet.";
+    const currentDestination = els.projectDestination.value;
+    const aiFolder = getAiVideosFolder();
+    els.projectDestination.innerHTML = '<option value="">Choose a project…</option>' + state.folders
+      .filter((folder) => (!aiFolder || String(folder.id) !== String(aiFolder.id)) && (editing ? !job.destination || String(folder.id) !== String(job.destination.id) : !batch || String(folder.id) !== batch.folderId))
+      .map((folder) => `<option value="${escapeAttr(String(folder.id))}">${escapeHtml(folder.title || folder.name)}</option>`).join("");
+    els.projectDestination.value = pending && !editing && job.destination ? job.destination.id : currentDestination;
+    els.projectNewFields.hidden = els.projectKind.value !== "new";
+    els.projectExistingFields.hidden = els.projectKind.value !== "existing";
+    els.projectSource.disabled = Boolean(pending);
+    for (const element of [els.projectKind, els.projectName, els.projectDestination]) element.disabled = Boolean(pending && !editing);
+    els.projectMoveBtn.textContent = editing ? "Move batch to this destination" : "Move completed batch";
+    els.projectMoveBtn.disabled = Boolean(pending && !editing) || (!batch && !editing) || projectOperationBusy();
+    els.projectRetryBtn.hidden = !pending || Boolean(editing);
+    els.projectChangeBtn.hidden = !pending || Boolean(editing);
+    els.projectCancelBtn.hidden = !pending || job.entries.some((entry) => entry.videoMoved || entry.imageMoved || entry.done);
+    els.projectRetryBtn.disabled = projectOperationBusy();
+    els.projectViewBtn.hidden = !job || !job.complete;
+    if (job) {
+      const done = job.entries.filter((entry) => entry.done).length;
+      const failures = job.entries.filter((entry) => entry.error && !entry.done);
+      els.projectStatus.textContent = job.complete
+        ? `Moved ${done} videos to ${job.destination.title}. Download history preserved. Open the project to download.`
+        : `${editing ? "Choose a new destination. Already transferred items will be moved again too. " : ""}${done}/${job.entries.length} moved to ${job.destination ? job.destination.title : job.newName}. ${job.error || ""}${failures.length ? ` ${failures.length} need retry: ${failures[0].error}` : " Resume the saved transfer to continue."}`;
+    } else els.projectStatus.textContent = "Review the batch and destination, then move. Prompts, output order, and download history stay saved. New projects have no automatic expiry; existing projects keep their expiry settings.";
+  }
+
+  function openProjectOrganizer() {
+    els.projectOrganizer.hidden = false;
+    renderProjectOrganizer();
+    els.projectOrganizer.scrollIntoView({ behavior: "smooth", block: "start" });
+    if (state.projectTransfer && !state.projectTransfer.complete) els.projectRetryBtn.focus();
+    else els.projectSource.focus();
+  }
+
+  async function startProjectTransfer() {
+    if (projectOperationBusy()) throw new Error("Wait for other operations to finish before moving a batch.");
+    const previous = state.projectTransfer;
+    const editing = previous && !previous.complete && previous.changingDestination;
+    if (previous && !previous.complete && !editing) throw new Error("Resume the saved transfer first.");
+    const batch = editing ? { id: previous.sourceId, title: previous.sourceTitle, records: replanProjectEntries(previous).map((entry) => ({ key: entry.sourceKey, record: entry.record })) }
+      : getCompletedBatches().find((batch) => batch.id === els.projectSource.value);
+    if (!batch) throw new Error("Choose a completed batch first.");
+    if (batch.records.some(({ record }) => !record.imageId)) throw new Error("A source image ID is missing. This batch cannot be moved safely.");
+    let destination = null;
+    let newName = "";
+    if (els.projectKind.value === "existing") {
+      const folder = state.folders.find((folder) => String(folder.id) === els.projectDestination.value);
+      if (!folder || (editing ? previous.destination && String(folder.id) === String(previous.destination.id) : String(folder.id) === batch.folderId) || (getAiVideosFolder() && String(folder.id) === String(getAiVideosFolder().id))) throw new Error("Choose a different project as the destination.");
+      destination = { id: String(folder.id), title: folder.title || folder.name };
+      for (const { key, record } of batch.records) {
+        const existing = state.history.records[makeRecordKey(destination.id, record.imageId)];
+        if (existing && makeRecordKey(destination.id, record.imageId) !== key && String(existing.videoId) !== String(record.videoId)) {
+          throw new Error("The destination already has history for this image and a different video. Choose another project.");
+        }
+      }
+    } else {
+      const name = els.projectName.value.trim();
+      if (name.length < 2) throw new Error("Enter a project name with at least two characters.");
+      newName = buildSessionFolderName(name);
+    }
+    const order = planQueueDownloads(batch.records.map((entry) => entry.record));
+    state.projectTransfer = {
+      version: 1, sourceId: batch.id, sourceTitle: batch.title, destination, newName, complete: false,
+      entries: batch.records.map(({ key, record }) => ({ sourceKey: key, record: { ...record }, order: editing ? previous.entries.find((entry) => String(entry.record.imageId) === String(record.imageId)).order : order.find((row) => row.rec === record).num })),
+    };
+    saveProjectTransfer();
+    renderProjectOrganizer();
+    await runProjectTransfer();
+  }
+
   function getQueueDownloadCounts() {
     let completed = 0, downloaded = 0, remaining = 0;
     const folderId = state.selectedFolderId;
@@ -1294,6 +1546,8 @@ FORM: operate-a-cutting-bench-select-rail at 4/7 grounded, seed 2b9fb7b1 challen
 FINISH: unreviewed and undocumented is unfinished; this build ends with the finish review, the verdict, and DESIGN.md
 -->
     <style>
+  #ve-project-organizer[hidden], #ve-project-organizer [hidden] { display: none !important; }
+  #ve-project-organizer .ve-row { flex-wrap: wrap; }
       @import url('https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=JetBrains+Mono:wght@400;600&family=Instrument+Sans:wght@400;500;600&display=swap');
 #ve-manager-root {
     position: fixed;
@@ -1789,6 +2043,18 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
           <button class="ve-step" data-tab="timeline" type="button" role="tab" aria-selected="false"><span class="ve-step-top"><span class="ve-step-num">4</span> Step 04</span><strong>Stitch</strong><span>Timeline export</span><span class="ve-step-dot"></span></button>
           <button class="ve-step ve-step--log" data-tab="activity" type="button" role="tab" aria-selected="false" title="Event log"><i class="bi bi-activity"></i><span>Log</span></button>
         </nav>
+        <section class="ve-section" id="ve-project-organizer" hidden aria-labelledby="ve-project-title">
+          <div class="ve-section-title"><span id="ve-project-title">Organize completed batch</span><button class="ve-button ghost small" id="ve-project-close" type="button" aria-label="Close project organizer">Close</button></div>
+          <label class="ve-field-label" for="ve-project-source">Completed batch</label>
+          <select class="ve-select" id="ve-project-source"></select>
+          <p class="ve-field-hint" id="ve-project-preview" style="white-space:pre-line"></p>
+          <label class="ve-field-label" for="ve-project-kind">Move into</label>
+          <select class="ve-select" id="ve-project-kind"><option value="new">New project</option><option value="existing">Existing project</option></select>
+          <div id="ve-project-new-fields"><label class="ve-field-label" for="ve-project-name">Project name</label><input class="ve-input" id="ve-project-name" placeholder="e.g. Autumn campaign" maxlength="80" /></div>
+          <div id="ve-project-existing-fields" hidden><label class="ve-field-label" for="ve-project-destination">Destination project</label><select class="ve-select" id="ve-project-destination"></select></div>
+          <p class="ve-field-hint" id="ve-project-status" role="status" aria-live="polite"></p>
+          <div class="ve-row"><button class="ve-button primary" id="ve-project-move" type="button">Move completed batch</button><button class="ve-button primary" id="ve-project-retry" type="button" hidden>Resume / retry transfer</button><button class="ve-button ghost" id="ve-project-change" type="button" hidden>Change destination</button><button class="ve-button ghost" id="ve-project-cancel" type="button" hidden>Cancel unstarted transfer</button><button class="ve-button ghost" id="ve-project-view" type="button" hidden>Open project to download</button></div>
+        </section>
 
         <!-- LIBRARY -->
         <div class="ve-tab-panel active" data-panel="library">
@@ -2088,6 +2354,7 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
             <div class="ve-progress" title="Download progress"><div class="ve-progress-bar" id="ve-queue-download-progress"></div></div>
             <div class="ve-row" style="margin-top:10px">
               <button class="ve-button primary" id="ve-download-completed-btn" type="button"><i class="bi bi-download"></i> Download completed</button>
+              <button class="ve-button ghost small" id="ve-organize-project-btn" type="button">Organize into project</button>
               <button class="ve-button ghost small" id="ve-retry-all-failed-btn" type="button" title="Retry every failed item"><i class="bi bi-arrow-clockwise"></i> Retry failed</button>
             </div>
             <button class="ve-button ghost small ve-hidden" id="ve-download-remaining-btn" type="button" style="display:none;">Remaining only</button>
@@ -2130,6 +2397,7 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
             <p class="ve-section-help">Load videos from the active folder, select, then download.</p>
             <div class="ve-row">
               <button class="ve-button primary" id="ve-load-videos-btn" type="button"><i class="bi bi-collection-play"></i> Load videos in folder</button>
+              <button class="ve-button ghost" id="ve-organize-collect-btn" type="button">Organize into project</button>
               <button class="ve-button ghost" id="ve-select-all-videos-btn" type="button"><i class="bi bi-check2-square"></i> Select visible</button>
             </div>
             <div style="margin:10px 0; background:#F9FAFB; border:1px solid #E6E8EF; border-radius:1px; padding:9px;">
@@ -2316,6 +2584,20 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
     queueDownloadSummary: root.querySelector("#ve-queue-download-summary"),
     queueDownloadProgress: root.querySelector("#ve-queue-download-progress"),
     downloadCompletedBtn: root.querySelector("#ve-download-completed-btn"),
+    projectOrganizer: root.querySelector("#ve-project-organizer"),
+    projectSource: root.querySelector("#ve-project-source"),
+    projectKind: root.querySelector("#ve-project-kind"),
+    projectName: root.querySelector("#ve-project-name"),
+    projectNewFields: root.querySelector("#ve-project-new-fields"),
+    projectExistingFields: root.querySelector("#ve-project-existing-fields"),
+    projectDestination: root.querySelector("#ve-project-destination"),
+    projectPreview: root.querySelector("#ve-project-preview"),
+    projectStatus: root.querySelector("#ve-project-status"),
+    projectMoveBtn: root.querySelector("#ve-project-move"),
+    projectRetryBtn: root.querySelector("#ve-project-retry"),
+    projectChangeBtn: root.querySelector("#ve-project-change"),
+    projectCancelBtn: root.querySelector("#ve-project-cancel"),
+    projectViewBtn: root.querySelector("#ve-project-view"),
     downloadRemainingBtn: root.querySelector("#ve-download-remaining-btn"),
     retryAllFailedBtn: root.querySelector("#ve-retry-all-failed-btn"),
     retryAllSummary: root.querySelector("#ve-retry-all-summary"),
@@ -3108,9 +3390,10 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
   function planQueueDownloads(records) {
     const run = state.gen && state.gen.run;
     const genPos = (rec) => {
-      if (!run || String(run.folderId) !== String(rec.folderId)) return null;
+      if (Number.isInteger(rec.projectOrder) && rec.projectOrder > 0) return rec.projectOrder;
+      if (!run) return null;
       const item = (run.items || []).find((it) => it.image && String(it.image.mediaId) === String(rec.imageId));
-      return item ? item.index + 1 : null;
+      return item && String(item.projectFolderId || run.folderId) === String(rec.folderId) ? item.index + 1 : null;
     };
     const queuePos = (rec) => getQueuePositionForMedia(rec.imageId);
     const natural = (a, b) => String(a || "").localeCompare(String(b || ""), undefined, { numeric: true, sensitivity: "base" });
@@ -4454,6 +4737,10 @@ async function downloadQueueCompleted({ onlyRemaining }) {
   }
 
   async function pollStatuses() {
+    return projectSafeBackground(pollStatusesCore);
+  }
+
+  async function pollStatusesCore() {
     const pendingRecords = Object.values(state.history.records).filter(
       (record) => {
         const status = normalizeStatus(record.status);
@@ -5159,11 +5446,12 @@ async function downloadQueueCompleted({ onlyRemaining }) {
   // (the site renames videos itself when they finish).
   async function placeGenVideo(run, item, finished) {
     const video = item.video;
+    const folderId = item.projectFolderId || run.folderId;
     const tag = `#${padIndex(item.index)}`;
     try {
       let videoId = video.mediaId;
       if (!videoId) {
-        const record = getRecord(run.folderId, item.image.mediaId);
+        const record = getRecord(folderId, item.image.mediaId);
         videoId = (record && record.videoId) || null;
         if (!videoId) {
           const found = await findRecentAiVideo(video.uuid);
@@ -5171,11 +5459,11 @@ async function downloadQueueCompleted({ onlyRemaining }) {
           videoId = String(found.id);
         }
         updateGenItem(item, "video", { mediaId: videoId });
-        const record2 = getRecord(run.folderId, item.image.mediaId);
-        if (record2 && !record2.videoId) setRecord(run.folderId, item.image.mediaId, { ...record2, videoId });
+        const record2 = getRecord(folderId, item.image.mediaId);
+        if (record2 && !record2.videoId) setRecord(folderId, item.image.mediaId, { ...record2, videoId });
       }
       if (run.settings.moveVideosToFolder && !item.video.moved) {
-        await api.moveItem(videoId, run.folderId);
+        await api.moveItem(videoId, folderId);
         updateGenItem(item, "video", { moved: true });
       }
       if (finished && run.settings.renameOutputs && !item.video.renamed) {
@@ -5272,13 +5560,19 @@ async function downloadQueueCompleted({ onlyRemaining }) {
   // Syncs run items with history records (pollStatuses updates those every 15 s),
   // and moves/renames videos that have finished.
   async function pollGenRun() {
+    return projectSafeBackground(pollGenRunCore);
+  }
+
+  async function pollGenRunCore() {
     const run = state.gen.run;
     if (!run || run.mode !== "image2video") return;
     for (const item of run.items) {
+      const transfer = state.projectTransfer;
+      if (transfer && !transfer.complete && transfer.entries.some((entry) => entry.record.generatorRunId === run.id && String(entry.record.imageId) === String(item.image && item.image.mediaId))) continue;
       const video = item.video;
       if (!video || !video.uuid) continue;
       if (video.status === "running") {
-        const record = getRecord(run.folderId, item.image.mediaId);
+        const record = getRecord(item.projectFolderId || run.folderId, item.image.mediaId);
         let mapped = null;
         let detail = "";
         if (record && record.uuid === video.uuid) {
@@ -5325,6 +5619,7 @@ async function downloadQueueCompleted({ onlyRemaining }) {
   function genNeedsFollowUp(run) {
     return run.items.some(
       (item) =>
+        !(state.projectTransfer && !state.projectTransfer.complete && state.projectTransfer.entries.some((entry) => entry.record.generatorRunId === run.id && String(entry.record.imageId) === String(item.image && item.image.mediaId))) &&
         item.video &&
         (item.video.status === "running" ||
           (item.video.status === "completed" && run.settings.renameOutputs && item.video.mediaId && !item.video.nameVerified)),
@@ -6080,6 +6375,32 @@ async function downloadQueueCompleted({ onlyRemaining }) {
         downloadVideos(getFilteredVideos(), "Visible downloads"),
       );
     });
+    for (const id of ["ve-organize-project-btn", "ve-organize-collect-btn"]) root.querySelector("#" + id).addEventListener("click", openProjectOrganizer);
+    root.querySelector("#ve-project-close").addEventListener("click", () => { els.projectOrganizer.hidden = true; root.querySelector("#ve-organize-collect-btn").focus(); });
+    els.projectSource.addEventListener("change", renderProjectOrganizer);
+    els.projectKind.addEventListener("change", renderProjectOrganizer);
+    els.projectMoveBtn.addEventListener("click", () => handleAction(startProjectTransfer));
+    els.projectRetryBtn.addEventListener("click", () => handleAction(runProjectTransfer));
+    els.projectChangeBtn.addEventListener("click", () => {
+      state.projectTransfer.changingDestination = true;
+      saveProjectTransfer();
+      els.projectKind.value = "new";
+      els.projectName.value = "";
+      renderProjectOrganizer();
+      els.projectKind.focus();
+    });
+    els.projectCancelBtn.addEventListener("click", () => {
+      if (state.projectTransfer.entries.some((entry) => entry.videoMoved || entry.imageMoved || entry.done)) return;
+      state.projectTransfer = null;
+      localStorage.removeItem(PROJECT_TRANSFER_KEY);
+      renderProjectOrganizer();
+    });
+    els.projectViewBtn.addEventListener("click", () => {
+      selectFolder(state.projectTransfer.destination.id);
+      els.projectOrganizer.hidden = true;
+      setActiveTab("queue");
+      els.downloadCompletedBtn.focus();
+    });
     els.downloadCompletedBtn.addEventListener("click", () => handleAction(() => downloadQueueCompleted({ onlyRemaining: false })));
     els.downloadRemainingBtn.addEventListener("click", () => handleAction(() => downloadQueueCompleted({ onlyRemaining: true })));
     els.stopDownloadsBtn.addEventListener("click", () => {
@@ -6433,6 +6754,7 @@ async function downloadQueueCompleted({ onlyRemaining }) {
     renderVideos();
     updateButtonStates();
     await refreshFolders();
+    if (state.projectTransfer && !state.projectTransfer.complete) openProjectOrganizer();
     if (savedUi.referenceFolderId) els.referenceFolderSelect.value = String(savedUi.referenceFolderId);
     if ((config.characters || []).some((character) => character.mediaId) && els.referenceFolderSelect.value) {
       loadReferenceImages().catch((error) => logLine(`Could not load reference images: ${error.message}`));
