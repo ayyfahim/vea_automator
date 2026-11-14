@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VideoExpress Library Manager
 // @namespace    https://app.videoexpress.ai/
-// @version      0.9.9
+// @version      0.9.10
 // @description  Manage folders, upload images, batch generate images from prompts, and batch convert images to videos inside VideoExpress AI.
 // @match        https://app.videoexpress.ai/*
 // @grant        none
@@ -70,8 +70,9 @@
     imageTimeoutMs: 6 * 60 * 1000,
     renameOutputs: true,
     moveVideosToFolder: true,
-    // Generate: put each new run in its own dated folder (2026-11-20-01, -02, ...) created when Start is pressed.
+    // Generate: create a dated folder on Start for a new batch, then keep reusing it.
     autoSession: true,
+    batchFolderId: "",
     imagePrompts: "",
     videoPrompts: "",
   };
@@ -412,7 +413,7 @@
     }
     return { folderName, folder: created };
   }
-  // Generate, "New dated folder per run": a run gets its own folder named YYYY-MM-DD-NN (local date,
+  // Generate, new batch: a batch gets its own folder named YYYY-MM-DD-NN (local date,
   // NN = next free number that day). It is made only when Start is pressed, never on page load or
   // reload, so several batches on one day never share a folder and reloading creates nothing.
   let runSessionPromise = null;
@@ -1949,6 +1950,17 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
           <!-- PROMPTS → IMAGES / VIDEOS (Image → Video and Image maker modes) -->
           <div class="ve-section" data-show-modes="image2video image">
             <div class="ve-section-title"><span><i class="bi bi-card-text"></i> Prompts</span><span class="ve-muted" style="font-family:'JetBrains Mono',monospace; font-size:9px;">one per line · line N = output N</span></div>
+            <div class="ve-row" style="margin-bottom:10px">
+              <div><label class="ve-field-label" for="ve-auto-session">Is this a new batch or an existing batch?</label>
+                <select class="ve-select" id="ve-auto-session"><option value="new">New batch</option><option value="existing">Existing batch</option></select>
+              </div>
+              <div id="ve-batch-existing"><label class="ve-field-label" for="ve-batch-folder">Past project / session</label>
+                <select class="ve-select" id="ve-batch-folder"></select>
+                <button class="ve-button ghost small" id="ve-batch-preview-btn" type="button">Peek inside</button>
+              </div>
+            </div>
+            <p class="ve-field-hint" id="ve-batch-hint"></p>
+            <div id="ve-batch-preview" aria-live="polite"></div>
             <div class="ve-prompt-grid" id="ve-prompt-grid">
               <div>
                 <label class="ve-field-label" for="ve-image-prompts">Image prompts <span class="ve-count" id="ve-image-prompt-count">0</span></label>
@@ -1994,7 +2006,6 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
             <div class="ve-options">
               <label class="ve-check"><input class="ve-checkbox" id="ve-enhance-image-prompt" type="checkbox" /> <span><b>Enhance image prompts</b> — the site's AI rewrites them</span></label>
               <label class="ve-check" data-show-modes="image2video"><input class="ve-checkbox" id="ve-enhance-video-prompt" type="checkbox" /> <span><b>Enhance video prompts</b></span></label>
-              <label class="ve-check"><input class="ve-checkbox" id="ve-auto-session" type="checkbox" /> <span><b>New dated folder per run</b> - 2026-11-20-01, -02, ... made when you press Start</span></label>
               <label class="ve-check"><input class="ve-checkbox" id="ve-rename-outputs" type="checkbox" /> <span><b>Name in prompt order</b> — 001 - …</span></label>
               <label class="ve-check" data-show-modes="image2video"><input class="ve-checkbox" id="ve-move-videos" type="checkbox" /> <span><b>Put videos in the folder</b> — not only My AI Videos</span></label>
             </div>
@@ -2376,6 +2387,11 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
     enhanceImagePrompt: root.querySelector("#ve-enhance-image-prompt"),
     enhanceVideoPrompt: root.querySelector("#ve-enhance-video-prompt"),
     autoSession: root.querySelector("#ve-auto-session"),
+    batchFolder: root.querySelector("#ve-batch-folder"),
+    batchExisting: root.querySelector("#ve-batch-existing"),
+    batchHint: root.querySelector("#ve-batch-hint"),
+    batchPreview: root.querySelector("#ve-batch-preview"),
+    batchPreviewBtn: root.querySelector("#ve-batch-preview-btn"),
     renameOutputs: root.querySelector("#ve-rename-outputs"),
     moveVideos: root.querySelector("#ve-move-videos"),
     genStartBtn: root.querySelector("#ve-gen-start-btn"),
@@ -2518,6 +2534,7 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
   }
 
   function renderFolders() {
+    renderBatchPicker();
     const options = state.folders
       .map((folder) => {
         const selected =
@@ -3755,7 +3772,7 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
     config.imageConcurrency = Math.min(8, Math.max(1, Math.round(Number(els.imageConcurrency.value) || 3)));
     config.enhanceImagePrompt = Boolean(els.enhanceImagePrompt.checked);
     config.enhanceVideoPrompt = Boolean(els.enhanceVideoPrompt.checked);
-    if (els.autoSession) config.autoSession = Boolean(els.autoSession.checked);
+    if (els.autoSession) config.autoSession = els.autoSession.value === "new";
     config.renameOutputs = Boolean(els.renameOutputs.checked);
     config.moveVideosToFolder = Boolean(els.moveVideos.checked);
     config.defaultCharacterTag = els.defaultCharacter.value || "";
@@ -4574,10 +4591,10 @@ async function downloadQueueCompleted({ onlyRemaining }) {
   function validateGenInputs(mode) {
     const problems = [];
     const { imagePrompts, videoPrompts } = getGenPromptLists();
-    const folder = getSelectedFolder();
-    if (!folder && config.autoSession) {
+    const folder = state.folders.find((f) => String(f.id) === config.batchFolderId);
+    if (config.autoSession) {
       // A dated folder is created when Start is pressed.
-    } else if (!folder) problems.push("Pick a folder in the bar at the top first.");
+    } else if (!folder) problems.push("Choose an existing batch in Step 2 first.");
     else if (!config.autoSession && getAiVideosFolder() && String(getAiVideosFolder().id) === String(folder.id)) {
       problems.push('Pick one of your own folders, not "My AI Videos".');
     }
@@ -4858,6 +4875,7 @@ async function downloadQueueCompleted({ onlyRemaining }) {
       enhanceImagePrompt: config.enhanceImagePrompt,
       enhanceVideoPrompt: config.enhanceVideoPrompt,
       autoSession: config.autoSession,
+      batchFolderId: config.batchFolderId,
       renameOutputs: config.renameOutputs,
       moveVideosToFolder: config.moveVideosToFolder,
       characters: (config.characters || []).map(({ id, tag, description, mediaId, thumbUrl }) => ({ id, tag, description, mediaId, thumbUrl })),
@@ -5405,6 +5423,78 @@ async function downloadQueueCompleted({ onlyRemaining }) {
     }
   }
 
+  function renderBatchPicker() {
+    if (!els.batchFolder) return;
+    els.autoSession.value = config.autoSession ? "new" : "existing";
+    els.batchExisting.hidden = config.autoSession;
+    els.batchHint.textContent = config.autoSession
+      ? "A new dated folder will be created when you press Start. Reloading creates nothing."
+      : "Outputs go into the selected session. Peek inside to check its contents before starting.";
+    const aiFolder = getAiVideosFolder();
+    els.batchFolder.innerHTML = '<option value="">Choose a past project / session…</option>' + state.folders
+      .filter((folder) => !aiFolder || String(folder.id) !== String(aiFolder.id))
+      .map((folder) => `<option value="${escapeAttr(String(folder.id))}">${escapeHtml(folder.title || folder.name)}</option>`).join("");
+    els.batchFolder.value = config.batchFolderId;
+    batchPreviewRequest += 1;
+    els.batchPreview.innerHTML = "";
+  }
+
+  let batchPreviewRequest = 0;
+  async function previewBatchFolder() {
+    const request = ++batchPreviewRequest;
+    const folderId = config.batchFolderId;
+    if (config.autoSession || !folderId) {
+      els.batchPreview.textContent = "Choose an existing batch to preview.";
+      return;
+    }
+    els.batchPreview.textContent = "Loading session preview…";
+    try {
+      const payload = await api.getMedia(folderId, 1, 0, "");
+      if (request !== batchPreviewRequest || config.autoSession || folderId !== config.batchFolderId) return;
+      const media = Array.isArray(payload.results) ? payload.results : [];
+      const sample = media.slice(0, 8);
+      els.batchPreview.innerHTML = `<p class="ve-field-hint">${escapeHtml(String(payload.total ?? media.length))} items · showing ${sample.length}</p>`;
+      if (!sample.length) els.batchPreview.textContent = "This session is empty.";
+      for (const item of sample) {
+        const row = document.createElement("div");
+        row.className = "ve-media-cell";
+        const url = item.thumbUrl || item.thumbnail || "";
+        if (url) {
+          const parsed = new URL(url, location.origin);
+          if (["https:", "http:"].includes(parsed.protocol)) {
+            const img = document.createElement("img");
+            img.className = "ve-thumb";
+            img.src = parsed.href;
+            img.alt = "";
+            img.loading = "lazy";
+            row.append(img);
+          }
+        }
+        const name = document.createElement("span");
+        name.textContent = item.name || item.fileName || String(item.id);
+        row.append(name);
+        els.batchPreview.append(row);
+      }
+    } catch (error) {
+      if (request === batchPreviewRequest && !config.autoSession && folderId === config.batchFolderId) {
+        els.batchPreview.textContent = `Could not load preview: ${error.message}. Click Peek inside to retry.`;
+      }
+    }
+  }
+
+  async function prepareBatchFolder() {
+    if (config.autoSession) {
+      const result = await ensureRunSession();
+      config.batchFolderId = String(result.folder.id);
+      config.autoSession = false;
+      persistGenSettings();
+    } else if (!config.batchFolderId || !state.folders.some((folder) => String(folder.id) === config.batchFolderId)) {
+      throw new Error("Choose an existing batch in Step 2 first.");
+    }
+    selectFolder(config.batchFolderId);
+    renderBatchPicker();
+  }
+
   async function startGenerator() {
     if (state.gen.running || state.running) return;
     readCharactersFromList();
@@ -5416,7 +5506,7 @@ async function downloadQueueCompleted({ onlyRemaining }) {
       const ok = window.confirm("The last run still has unfinished lines. Start a new run instead? (Everything already made stays in your library.)");
       if (!ok) return;
     }
-    if (config.autoSession) await ensureRunSession();
+    await prepareBatchFolder();
     if (!getSelectedFolder()) throw new Error("Pick a folder in the bar at the top first.");
     if (getAiVideosFolder() && String(getAiVideosFolder().id) === String(getSelectedFolder().id)) {
       throw new Error('Pick one of your own folders, not "My AI Videos".');
@@ -5775,7 +5865,7 @@ async function downloadQueueCompleted({ onlyRemaining }) {
       [
         els.aspect, els.imageType, els.videoLength, els.imageConcurrency, els.imagePrompts, els.videoPrompts,
         els.addCharacterBtn, els.defaultCharacter, els.referenceFolderSelect, els.loadReferencesBtn,
-        els.enhanceImagePrompt, els.enhanceVideoPrompt, els.renameOutputs, els.moveVideos, els.autoSession,
+        els.enhanceImagePrompt, els.enhanceVideoPrompt, els.renameOutputs, els.moveVideos, els.autoSession, els.batchFolder, els.batchPreviewBtn,
       ].forEach((element) => {
         if (element) element.disabled = genBusy;
       });
@@ -6113,6 +6203,19 @@ async function downloadQueueCompleted({ onlyRemaining }) {
         renderCharacters();
       });
     });
+    els.autoSession.addEventListener("change", () => {
+      config.autoSession = els.autoSession.value === "new";
+      renderBatchPicker();
+    });
+    els.batchFolder.addEventListener("change", () => {
+      config.batchFolderId = els.batchFolder.value;
+      persistGenSettings();
+      if (config.batchFolderId) selectFolder(config.batchFolderId);
+      else renderBatchPicker();
+      updatePromptCheck();
+      previewBatchFolder();
+    });
+    els.batchPreviewBtn.addEventListener("click", previewBatchFolder);
     [
       els.imageType, els.imageConcurrency, els.defaultCharacter,
       els.enhanceImagePrompt, els.enhanceVideoPrompt, els.renameOutputs, els.moveVideos, els.autoSession,
@@ -6191,7 +6294,7 @@ async function downloadQueueCompleted({ onlyRemaining }) {
     ["enhanceImagePrompt", "enhanceVideoPrompt", "renameOutputs", "moveVideosToFolder", "autoSession"].forEach((key) => {
       if (typeof savedUi[key] === "boolean") config[key] = savedUi[key];
     });
-    ["imagePrompts", "videoPrompts", "defaultCharacterTag"].forEach((key) => {
+    ["imagePrompts", "videoPrompts", "defaultCharacterTag", "batchFolderId"].forEach((key) => {
       if (typeof savedUi[key] === "string") config[key] = savedUi[key];
     });
     if (Array.isArray(savedUi.characters)) {
@@ -6268,7 +6371,7 @@ async function downloadQueueCompleted({ onlyRemaining }) {
     els.imageConcurrency.value = String(config.imageConcurrency);
     els.enhanceImagePrompt.checked = config.enhanceImagePrompt;
     els.enhanceVideoPrompt.checked = config.enhanceVideoPrompt;
-    if (els.autoSession) els.autoSession.checked = Boolean(config.autoSession);
+    if (els.autoSession) els.autoSession.value = config.autoSession ? "new" : "existing";
     els.renameOutputs.checked = config.renameOutputs;
     els.moveVideos.checked = config.moveVideosToFolder;
     els.imagePrompts.value = config.imagePrompts;
