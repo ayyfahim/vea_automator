@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VideoExpress Library Manager
 // @namespace    https://app.videoexpress.ai/
-// @version      0.9.11
+// @version      0.9.12
 // @description  Manage folders, upload images, batch generate images from prompts, and batch convert images to videos inside VideoExpress AI.
 // @match        https://app.videoexpress.ai/*
 // @grant        none
@@ -124,6 +124,7 @@
       csrfToken: "",
       csrfHeaderName: "X-CSRF-TOKEN",
       bearerToken: "",
+      aiApiCsrfToken: "",
       lastRefreshedAt: 0,
     },
     timelineExport: {
@@ -685,10 +686,82 @@
       };
   }
 
+  // The site's /ai/api/* POSTs need a `_csrf_token` form field. Its value is
+  // `aiApiCsrfToken` from the inline `app.start({...})` call in the page HTML.
+  const AI_API_CSRF_RE = /aiApiCsrfToken\s*:\s*["']([^"']+)["']/;
+
+  function readAiApiCsrfTokenFromPage() {
+    try {
+      const opts = window.app && window.app.options;
+      if (opts && opts.aiApiCsrfToken) return String(opts.aiApiCsrfToken);
+    } catch {
+      // Page globals may be unavailable.
+    }
+    for (const script of document.querySelectorAll("script:not([src])")) {
+      const match = AI_API_CSRF_RE.exec(script.textContent || "");
+      if (match) return match[1];
+    }
+    return "";
+  }
+
+  function getAiApiCsrfToken() {
+    if (!state.auth.aiApiCsrfToken) {
+      state.auth.aiApiCsrfToken = readAiApiCsrfTokenFromPage();
+    }
+    return state.auth.aiApiCsrfToken;
+  }
+
+  // Load a fresh token from the server when the page's copy has gone stale.
+  async function refreshAiApiCsrfToken() {
+    try {
+      const response = await fetch("/", {
+        credentials: "include",
+        cache: "no-store",
+      });
+      const match = AI_API_CSRF_RE.exec(await response.text());
+      if (match) {
+        state.auth.aiApiCsrfToken = match[1];
+        return true;
+      }
+    } catch (error) {
+      console.warn("[VE] Could not refresh aiApiCsrfToken", error);
+    }
+    return false;
+  }
+
+  function isAiApiPost(url, options) {
+    if (String(options.method || "GET").toUpperCase() !== "POST") return false;
+    try {
+      return new URL(url, location.href).pathname.startsWith("/ai/api/");
+    } catch {
+      return false;
+    }
+  }
+
+  function withAiApiCsrfToken(body) {
+    const token = getAiApiCsrfToken();
+    if (!token) return body;
+    if (typeof body === "string" || body == null) {
+      const params = new URLSearchParams(body || "");
+      params.set("_csrf_token", token);
+      return params.toString();
+    }
+    if (body instanceof URLSearchParams || body instanceof FormData) {
+      body.set("_csrf_token", token);
+    }
+    return body;
+  }
+
+  function isCsrfInvalidBody(text) {
+    return /csrf_token_invalid/i.test(String(text || ""));
+  }
+
   async function sessionFetch(url, options = {}, label = "Request") {
+    const needsAiCsrf = isAiApiPost(url, options);
     const makeRequest = () =>
       fetch(url, {
         ...options,
+        body: needsAiCsrf ? withAiApiCsrfToken(options.body) : options.body,
         credentials: "include",
         headers: {
           ...getDynamicAuthHeaders(),
@@ -698,8 +771,17 @@
 
     let response = await makeRequest();
     if ([401, 403, 419].includes(response.status)) {
-      refreshAuthFromPage();
-      response = await makeRequest();
+      const text = await response.clone().text().catch(() => "");
+      if (needsAiCsrf && isCsrfInvalidBody(text)) {
+        // Retry only if the server handed us a new token.
+        const before = state.auth.aiApiCsrfToken;
+        if ((await refreshAiApiCsrfToken()) && state.auth.aiApiCsrfToken !== before) {
+          response = await makeRequest();
+        }
+      } else {
+        refreshAuthFromPage();
+        response = await makeRequest();
+      }
     }
     return assertOk(response, label);
   }
@@ -4629,6 +4711,8 @@ async function downloadQueueCompleted({ onlyRemaining }) {
               ? "parallel_limit"
               : "failed";
             if (status === "parallel_limit") retries += 1;
+            const sessionExpired =
+              error && error.status === 403 && isCsrfInvalidBody(error.bodyText);
 
             const nextRecord = {
               ...baseRecord,
@@ -4643,6 +4727,16 @@ async function downloadQueueCompleted({ onlyRemaining }) {
             item.status = status;
             renderQueue();
             logLine(`Submit failed for ${item.media.name}: ${message}`);
+
+            if (sessionExpired) {
+              // Every later item would fail the same way, so stop here.
+              state.stopRequested = true;
+              logLine(
+                "Session expired (CSRF token rejected). Reload the page, log in if asked, then start the queue again.",
+              );
+              done = true;
+              break;
+            }
 
             if (
               status === "parallel_limit" &&
